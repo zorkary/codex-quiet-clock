@@ -29,8 +29,8 @@ That runs the example above through the real local server. It uses a temporary f
 Use a checkout you plan to keep. You can install either part or both:
 
 ```bash
-scripts/install_hook.sh
 scripts/install_mcp.sh
+scripts/install_hook.sh
 ```
 
 - **Hook:** When you send a prompt, Codex gets the local date, time, thread ID and time since the last user message already in the log. It doesn't post to the chat.
@@ -94,8 +94,8 @@ Pass the current `thread_id`. Without a supplied or environment ID, the server w
 To undo the direct install:
 
 ```bash
-scripts/uninstall_hook.sh
 codex mcp remove quiet_clock
+scripts/uninstall_hook.sh
 ```
 
 ## Development

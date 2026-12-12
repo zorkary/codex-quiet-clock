@@ -43,14 +43,21 @@ def edit(text: str, block: str) -> str:
     before = "".join(lines[:start])
     # A marker in a multiline string or open array is not a block boundary.
     tomllib.loads(before)
-    old = tomllib.loads("".join(lines[start:stop]))
+    # Codex can insert the MCP table before a trailing END comment.
+    # Preserve the whole table verbatim, outside the replacement markers.
+    split = next(
+        (i for i in range(start + 1, stop - 1)
+         if lines[i].strip() == "[mcp_servers.quiet_clock]"),
+        stop - 1,
+    )
+    old = tomllib.loads("".join(lines[start:split]))
     try:
         command = old["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
     except (KeyError, IndexError, TypeError):
         command = None
     if not isinstance(command, str) or old != tomllib.loads(hook_block(command)):
         raise SystemExit("Unexpected content in Quiet Clock block; config unchanged.")
-    return before + block + "".join(lines[stop:])
+    return before + block + "".join(lines[split:stop - 1]) + "".join(lines[stop:])
 
 
 def main(action: str, config: Path) -> None:

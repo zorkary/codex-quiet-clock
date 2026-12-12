@@ -67,6 +67,18 @@ class HookConfigTests(unittest.TestCase):
         self.run_script("uninstall")
         self.assertEqual(self.config.read_bytes(), original)
 
+    def test_codex_inserts_server_before_end_marker(self):
+        self.run_script("install")
+        hook = self.config.read_bytes()
+        server = b'[mcp_servers.quiet_clock]\ncommand = "python3"\n'
+        combined = hook.replace(END, b"\n" + server + END)
+        self.config.write_bytes(combined)
+        self.run_script("install")
+        self.assertEqual(self.config.read_bytes(), hook + server)
+        self.config.write_bytes(combined)
+        self.run_script("uninstall")
+        self.assertEqual(self.config.read_bytes(), server)
+
     def test_preserves_surrounding_bytes(self):
         before = b'# keep  \r\nvalue = "ok"  \r\n\r\n'
         after = b'[other]\r\nkeep = true  '
