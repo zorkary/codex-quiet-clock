@@ -1,7 +1,7 @@
 {
   "name": "quiet-clock",
-  "version": "0.1.1",
-  "description": "Local read-only timing context hook and MCP for Codex.",
+  "version": "0.2.0",
+  "description": "Find when something happened in a Codex thread, using local timestamps.",
   "author": {
     "name": "Quiet Clock contributors",
     "url": "https://github.com/zorkary/codex-quiet-clock"
@@ -20,7 +20,7 @@
   "mcpServers": "./.mcp.json",
   "interface": {
     "displayName": "Quiet Clock",
-    "shortDescription": "Thread-time awareness for Codex",
+    "shortDescription": "A local timeline for Codex conversations",
     "longDescription": "Quiet Clock gives Codex compact timing context through a UserPromptSubmit hook and read-only timeline tools through a local stdio MCP server. It has no daemon, network service, or runtime write path.",
     "developerName": "Quiet Clock contributors",
     "category": "Productivity",

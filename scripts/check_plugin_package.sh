@@ -30,8 +30,27 @@ for file in __init__.py hook.py mcp_server.py time_context.py transcript.py; do
   }
 done
 
-printf '%s\n' '{"hook_event_name":"UserPromptSubmit","session_id":"plugin-check","turn_id":"turn-1"}' \
-  | (cd "$plugin_root" && python3 quiet_clock/hook.py) \
-  | python3 -m json.tool >/dev/null
+# Exercise the bundled command outside its checkout, like a user in a different project.
+python3 -I - "$plugin_root" <<'PY'
+import json, os, subprocess, sys, tempfile
+from pathlib import Path
+
+root = Path(sys.argv[1])
+hooks = json.loads((root / "hooks/hooks.json").read_text())["hooks"]
+cmd = hooks["UserPromptSubmit"][0]["hooks"][0]["command"]
+expected = 'python3 "${PLUGIN_ROOT}/quiet_clock/hook.py"'
+if cmd != expected:
+    raise SystemExit("Unexpected bundled hook command")
+with tempfile.TemporaryDirectory() as tmp:
+    plugin = Path(tmp) / "example plugin"
+    plugin.symlink_to(root, target_is_directory=True)
+    out = subprocess.run(
+        ["/bin/sh", "-c", cmd], cwd=tmp, input="{}", check=True,
+        env={**os.environ, "CODEX_HOME": tmp, "PLUGIN_ROOT": str(plugin)},
+        capture_output=True, text=True,
+    )
+    if "Quiet Clock is active." not in json.loads(out.stdout)["hookSpecificOutput"]["additionalContext"]:
+        raise SystemExit("Bundled hook did not return timing context")
+PY
 
 echo "check_plugin_package: ok"

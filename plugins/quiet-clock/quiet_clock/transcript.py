@@ -23,13 +23,13 @@ class ThreadRef:
     title: str = ""
     updated_at_ms: int | None = None
 
-    def as_dict(self, include_path: bool = False) -> dict[str, Any]:
+    def as_dict(self, include_path: bool = False, include_context: bool = True) -> dict[str, Any]:
         value: dict[str, Any] = {
             "thread_id": self.thread_id,
-            "cwd": self.cwd,
-            "title": self.title,
             "updated_at_ms": self.updated_at_ms,
         }
+        if include_context:
+            value.update(cwd=self.cwd, title=self.title)
         if include_path:
             value["rollout_path"] = self.rollout_path
         return value
@@ -67,17 +67,16 @@ def normalize_snippet_chars(value: Any, default: int = DEFAULT_SNIPPET_CHARS) ->
     return max(0, min(parsed, MAX_SNIPPET_CHARS))
 
 
-def parse_timestamp(value: str | None) -> datetime:
-    if not value:
-        return datetime.now(timezone.utc)
-    text = value.replace("Z", "+00:00")
+def parse_timestamp(value: str | None) -> datetime | None:
+    if not isinstance(value, str):
+        return None
     try:
-        parsed = datetime.fromisoformat(text)
-    except ValueError:
-        return datetime.now(timezone.utc)
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
+        parsed = datetime.fromisoformat(value)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return None
 
 
 def compact_text(text: str, max_chars: int = DEFAULT_SNIPPET_CHARS) -> str:
@@ -86,7 +85,9 @@ def compact_text(text: str, max_chars: int = DEFAULT_SNIPPET_CHARS) -> str:
     collapsed = " ".join((text or "").split())
     if len(collapsed) <= max_chars:
         return collapsed
-    return collapsed[: max(0, max_chars - 1)].rstrip() + "..."
+    if max_chars <= 3:
+        return collapsed[:max_chars]
+    return collapsed[: max_chars - 3].rstrip() + "..."
 
 
 def text_from_content(content: Any) -> str:
@@ -108,21 +109,18 @@ def path_is_within(child: Path, root: Path) -> bool:
     try:
         child.resolve().relative_to(root.resolve())
         return True
-    except (OSError, ValueError):
+    except (OSError, RuntimeError, ValueError):
         return False
 
 
 def resolve_transcript_path(value: str | os.PathLike[str]) -> str | None:
-    candidate = Path(value).expanduser()
     try:
-        resolved = candidate.resolve()
-    except OSError:
-        return None
-    if not resolved.exists() or not resolved.is_file():
-        return None
-    if resolved.suffix != ".jsonl" or not resolved.name.startswith("rollout-"):
-        return None
-    if not path_is_within(resolved, SESSIONS_ROOT):
+        resolved = Path(value).expanduser().resolve(strict=True)
+        if resolved.suffix != ".jsonl" or not resolved.name.startswith("rollout-"):
+            return None
+        if not path_is_within(resolved, SESSIONS_ROOT) or not resolved.is_file():
+            return None
+    except (OSError, RuntimeError, ValueError):
         return None
     return str(resolved)
 
@@ -143,19 +141,26 @@ def iter_jsonl_records(path: str | os.PathLike[str], max_bytes: int | None = Non
             if not raw.strip():
                 continue
             try:
-                yield line_no, json.loads(raw)
-            except json.JSONDecodeError:
+                record = json.loads(raw)
+            except (json.JSONDecodeError, UnicodeDecodeError):
                 continue
+            if isinstance(record, dict):
+                yield line_no, record
 
 
 def timeline_item_from_record(line_no: int, record: dict[str, Any], include_tools: bool = False) -> TimelineItem | None:
     timestamp = parse_timestamp(record.get("timestamp"))
+    if timestamp is None:
+        # A damaged or partial row must never become the most recent message.
+        return None
     rtype = record.get("type")
     payload = record.get("payload") if isinstance(record.get("payload"), dict) else {}
 
     if rtype == "event_msg":
         ptype = payload.get("type")
-        if ptype == "user_message":
+        if not isinstance(ptype, str):
+            return None
+        if ptype == "user_message" and isinstance(payload.get("message"), str):
             return TimelineItem(
                 id=f"event:{line_no}",
                 role="user",
@@ -164,7 +169,7 @@ def timeline_item_from_record(line_no: int, record: dict[str, Any], include_tool
                 source="event_msg.user_message",
                 item_type="message",
             )
-        if ptype == "agent_message":
+        if ptype == "agent_message" and isinstance(payload.get("message"), str):
             return TimelineItem(
                 id=f"event:{line_no}",
                 role="assistant",
@@ -199,9 +204,11 @@ def timeline_item_from_record(line_no: int, record: dict[str, Any], include_tool
 
     if rtype == "response_item":
         ptype = payload.get("type")
+        if not isinstance(ptype, str):
+            return None
         if ptype == "message":
             role = payload.get("role") or "unknown"
-            if role == "developer":
+            if not isinstance(role, str) or role == "developer":
                 return None
             text = text_from_content(payload.get("content"))
             return TimelineItem(
@@ -234,7 +241,7 @@ def load_timeline(path: str | os.PathLike[str], include_tools: bool = False, max
         if not item:
             continue
         if item.role in {"user", "assistant"}:
-            key = (item.role, item.timestamp.isoformat(), compact_text(item.text, 500))
+            key = (item.role, item.timestamp.isoformat(), item.text)
             if key in seen_user_agent:
                 continue
             seen_user_agent.add(key)
@@ -244,26 +251,40 @@ def load_timeline(path: str | os.PathLike[str], include_tools: bool = False, max
 
 
 def state_db_connection() -> sqlite3.Connection | None:
-    if not STATE_DB.exists():
-        return None
     try:
+        if not STATE_DB.exists():
+            return None
         return sqlite3.connect(f"file:{STATE_DB}?mode=ro", uri=True)
-    except sqlite3.Error:
+    except (OSError, sqlite3.Error):
         return None
 
 
 def latest_rollout_file() -> str | None:
-    if not SESSIONS_ROOT.exists():
-        return None
-    candidates = list(SESSIONS_ROOT.rglob("rollout-*.jsonl"))
-    if not candidates:
-        return None
-    return str(max(candidates, key=lambda p: p.stat().st_mtime))
+    newest: str | None = None
+    newest_mtime = 0
+    try:
+        for candidate in SESSIONS_ROOT.rglob("rollout-*.jsonl"):
+            path = resolve_transcript_path(candidate)
+            if path is None:
+                continue
+            try:
+                mtime = Path(path).stat().st_mtime_ns
+            except OSError:
+                continue  # The file may have rotated during discovery.
+            if newest is None or mtime > newest_mtime:
+                newest, newest_mtime = path, mtime
+    except OSError:
+        pass  # Keep any validated result if traversal is interrupted.
+    return newest
 
 
 def resolve_thread(thread_id: str | None = None, allow_latest: bool = False) -> ThreadRef | None:
     env_thread = os.environ.get("CODEX_THREAD_ID") or os.environ.get("CODEX_SESSION_ID")
     target = thread_id or env_thread or ""
+    if not isinstance(target, str):
+        return None
+    if not target and not allow_latest:
+        return None
     if target:
         resolved_target = resolve_transcript_path(target)
         if resolved_target:
@@ -272,21 +293,17 @@ def resolve_thread(thread_id: str | None = None, allow_latest: bool = False) -> 
     con = state_db_connection()
     if con:
         try:
-            if target:
-                row = con.execute(
-                    "select id, rollout_path, cwd, coalesce(title, ''), updated_at_ms from threads where id = ? limit 1",
-                    (target,),
-                ).fetchone()
-            elif allow_latest:
-                row = con.execute(
-                    "select id, rollout_path, cwd, coalesce(title, ''), updated_at_ms from threads where rollout_path is not null order by updated_at_ms desc limit 1"
-                ).fetchone()
-            else:
-                row = None
-            if row and row[1]:
-                rollout_path = resolve_transcript_path(row[1])
-                if rollout_path:
-                    return ThreadRef(thread_id=row[0], rollout_path=rollout_path, cwd=row[2] or "", title=row[3] or "", updated_at_ms=row[4])
+            select = "select id, rollout_path, cwd, coalesce(title, ''), updated_at_ms from threads "
+            queries = [(select + "where id = ? limit 1", (target,))] if target else []
+            if allow_latest:
+                queries.append((select + "where rollout_path is not null order by updated_at_ms desc", ()))
+            for sql, args in queries:
+                for row in con.execute(sql, args):
+                    if not isinstance(row[1], str) or not row[1]:
+                        continue
+                    path = resolve_transcript_path(row[1])
+                    if path:
+                        return ThreadRef(row[0], path, row[2] or "", row[3] or "", row[4])
         except sqlite3.Error:
             pass
         finally:
@@ -306,6 +323,16 @@ def missing_thread_error() -> dict[str, Any]:
     }
 
 
+def matching_items(items: Iterable[TimelineItem], query: str, role: str | None) -> Iterable[TimelineItem]:
+    terms = query.casefold().split()
+    for item in items:
+        if role and item.role != role:
+            continue
+        text = item.text.casefold()
+        if all(term in text for term in terms):
+            yield item
+
+
 def find_messages(
     query: str,
     role: str | None = None,
@@ -315,23 +342,20 @@ def find_messages(
     include_snippets: bool = True,
     snippet_chars: int = DEFAULT_SNIPPET_CHARS,
     debug_paths: bool = False,
+    occurrence: str = "latest",
 ) -> dict[str, Any]:
+    if occurrence not in ("first", "latest"):
+        return {"ok": False, "error": "occurrence must be first or latest", "matches": []}
     ref = resolve_thread(thread_id, allow_latest=allow_latest)
     if not ref:
         return {**missing_thread_error(), "matches": []}
-    items = load_timeline(ref.rollout_path, include_tools=False, max_bytes=None)
-    query_terms = [term.lower() for term in query.split() if term.strip()]
-    matches = []
-    for item in items:
-        if role and item.role != role:
-            continue
-        haystack = item.text.lower()
-        if not query_terms or all(term in haystack for term in query_terms):
-            matches.append(item)
-    matches = matches[-max(1, min(limit, 50)) :]
+    items = load_timeline(ref.rollout_path, include_tools=role == "tool", max_bytes=None)
+    matches = list(matching_items(items, query, role))
+    count = max(1, min(limit, 50))
+    matches = matches[:count] if occurrence == "first" else matches[-count:]
     return {
         "ok": True,
-        "thread": ref.as_dict(include_path=debug_paths),
+        "thread": ref.as_dict(include_path=debug_paths, include_context=include_snippets and snippet_chars > 0),
         "count": len(matches),
         "matches": [item.as_dict(snippet_chars, include_snippet=include_snippets) for item in matches],
     }

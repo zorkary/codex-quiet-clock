@@ -1,53 +1,30 @@
-# Runtime Notes
+# Runtime notes
 
-Quiet Clock uses Codex hooks and MCP because those extension points exist today. It does not assume Codex lacks timestamps internally; local session logs can already contain timestamped events. The hook provides lightweight, predictable timing context at prompt submission time; the MCP provides deeper chronology lookup only when needed.
+Quiet Clock answers two different questions:
 
-This split keeps the default context small while making exact timing available through an explicit read-only interface instead of ad hoc transcript spelunking. In baseline Codex sessions without Quiet Clock, the model may know message order and current environment dates, or infer timing from file/tool artifacts, but it should not be assumed to have reliable per-message chat timestamps in active context.
+- **What time was it when this prompt arrived?** The `UserPromptSubmit` hook adds a short note to model context. It reads up to the last 5 MB of the requested session log to find the previous user prompt. If there's no valid prompt, it leaves the interval out.
+- **When did something happen earlier in this thread?** The local stdio server searches recorded timestamps. It only uses file modification time to choose a file if the caller explicitly allows latest-thread discovery and there's no usable index hit.
 
-A future Codex runtime could expose basic timing as hidden message metadata or a native transcript/timeline API directly:
+An assistant may already have a clock or access to shell time. That's useful for “now.” Neither gives the timestamp of a particular past message.
 
-- message creation time
-- local timezone/date context
-- turn index
-- elapsed time since prior user turn
-- compact compaction notes for long pauses and date boundaries
+## History
 
-In that shape, a tool like Quiet Clock might shrink to a thin compatibility layer or disappear entirely. The common case would not require reconstructing timing from local transcript files.
+The reader looks for the local Codex session index and rollout files under `$CODEX_HOME`, defaulting to `~/.codex`. This is a local file format, not a stable API. A new layout, deleted messages, or an ephemeral session can leave gaps. It doesn't recover missing data.
 
-Quiet Clock is a local implementation of that hook-plus-tool pattern, not a claim that runtime-level timing does not exist.
+For a repeated phrase, use a role and `occurrence: "first"` or `"latest"`. For an exact reference, use a returned item's `id` as `message_id`. IDs derived from line numbers can change if a file is rewritten.
 
-## Plugin Packaging Status
+Turn lookups count from the earliest matching turn event. A gap between prompts isn't a measure of time spent executing tools. The hook notes an hour-long pause, marks six hours as potentially stale, and checks local date boundaries separately. For precise elapsed times, use the millisecond field.
 
-Codex `0.130.0-alpha.5` moves plugin packaging closer to the shape Quiet Clock wants, but not far enough that plugin install should replace the direct install path yet.
+## Packaging
 
-- `codex features list` reports `hooks` and `plugins` as stable.
-- `codex features list` reports `plugin_hooks` as under development.
-- Upstream [openai/codex#19705](https://github.com/openai/codex/pull/19705) adds discovery/runtime plumbing for plugin-bundled hooks behind the `plugin_hooks` feature flag.
-- Upstream [openai/codex#21447](https://github.com/openai/codex/pull/21447) makes bundled hooks visible in plugin detail views.
-- Direct hook install works without feature flags.
-- Direct MCP install works without feature flags.
+The [direct install](../README.md#install-in-codex) uses a marked TOML block and a local MCP registration. Review the exact hook after installing or moving the checkout. See [hook discovery and trust](https://developers.openai.com/codex/hooks/).
 
-That means Quiet Clock can keep the plugin bundle as a forward-compatible experiment, but should not make it the primary install flow until plugin hooks are stable by default. The direct hook + MCP scripts remain the supported path.
+The [plugin](../plugins/quiet-clock/) bundles the same Python code. It uses the Codex compatibility manifest, a stdio server, and a [hook rooted in the plugin directory](https://developers.openai.com/plugins/build/plugins). To register this repository as a marketplace in a compatible Codex CLI:
 
-## Codex App-Server Notes
+```bash
+codex plugin marketplace add zorkary/codex-quiet-clock
+```
 
-Codex `0.130` also exposes more app-server timing and thread-history shape:
+Select Quiet Clock in the plugin browser and review the hook. Registering a marketplace is separate from enabling the plugin. Don't also use the direct installers. If the plugin doesn't load in your runtime, disable it before using the scripts.
 
-- `codex app-server --listen ws://127.0.0.1:0` starts a local websocket server bound to loopback.
-- `thread` objects include `createdAt` and `updatedAt`.
-- `turn` objects include `startedAt`, `completedAt`, and `durationMs`.
-- turn item loading supports `notLoaded`, `summary`, and `full` views.
-
-Those APIs point toward a cleaner future implementation where Quiet Clock could query a supported app-server timeline instead of reconstructing timing from local session files. The current implementation stays conservative: read local Codex state, avoid daemons, avoid network services, and do not mutate transcripts.
-
-`codex remote-control` is a separate experimental entrypoint that starts a headless, remotely controllable app-server and connects to ChatGPT remote control infrastructure. It may become important for mobile or hosted control-plane workflows, but Quiet Clock does not require it.
-
-## Future Direction
-
-Quiet Clock should keep the same user-facing shape while allowing the timeline backend to evolve:
-
-- current backend: local Codex session state and rollout JSONL files
-- possible future backend: supported Codex app-server thread APIs
-- stable interface: ambient hook context plus read-only MCP tools
-
-That would let Quiet Clock use the best local Codex timing source available without forcing users to run a separate app-server or remote-control session for normal use.
+`scripts/check_plugin_package.sh` compares both copies and exercises the bundled hook from a different working directory. It doesn't install the plugin or verify a specific Codex client.

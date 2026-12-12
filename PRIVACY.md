@@ -10,7 +10,9 @@ During normal use, Quiet Clock may read:
 - Local Codex transcript/session files when a timeline tool needs chronology.
 - The local Codex session index in read-only SQLite mode.
 
-The `now` tool reads no transcript data.
+The `now` tool, including its optional deadline calculation, reads no transcript data. It does not store deadlines.
+
+The local server returns results to its caller. When used in Codex, those results become model context. Quiet Clock does not control how the caller processes or retains that context.
 
 ## What Quiet Clock Writes
 
@@ -42,6 +44,8 @@ Quiet Clock refuses arbitrary transcript paths. Transcript reads are limited to 
 
 Timeline outputs support:
 
-- `include_snippets=false` to suppress message snippets.
+- `include_snippets=false` to omit message snippets, the thread title and working directory. Thread and event IDs, roles and timestamps remain available.
 - `snippet_chars` to cap snippet length.
 - `debug_paths=true` to include raw local transcript paths only when debugging.
+
+The optional demo creates and removes a temporary example thread. It does not open your Codex sessions. The hook's previous-prompt check reads only the tail of the current local transcript, up to 5 MB. History tools may read the entire requested transcript even when snippets are off.

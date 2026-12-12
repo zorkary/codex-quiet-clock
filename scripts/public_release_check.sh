@@ -5,8 +5,9 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
 
 python3 -m unittest discover -s tests -v
-bash scripts/smoke_hook.sh >/tmp/quiet-clock-smoke-hook.out
-bash scripts/smoke_mcp.sh >/tmp/quiet-clock-smoke-mcp.out
+bash scripts/smoke_hook.sh >/dev/null
+bash scripts/smoke_mcp.sh >/dev/null
+python3 scripts/demo.py
 bash scripts/check_plugin_package.sh
 git diff --check
 bash scripts/privacy_scan.sh

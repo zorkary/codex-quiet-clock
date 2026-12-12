@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -10,14 +10,6 @@ from .transcript import TimelineItem, load_timeline, resolve_transcript_path
 
 STALE_AFTER_SECONDS = 6 * 60 * 60
 LONG_PAUSE_SECONDS = 60 * 60
-
-MCP_AFFORDANCES = [
-    "quiet_clock.now: current UTC/local time",
-    "quiet_clock.thread_timeline: compact thread chronology; pass this session/thread id when available",
-    "quiet_clock.elapsed_since: elapsed time since a message or turn; pass this session/thread id when available",
-    "quiet_clock.find_message: locate prior messages by text; pass this session/thread id when available",
-    "quiet_clock.staleness_report: stale context, long pauses, and date-boundary hints; pass this session/thread id when available",
-]
 
 
 def utc_now() -> datetime:
@@ -74,6 +66,23 @@ def current_time_info(now: datetime | None = None) -> dict[str, Any]:
     }
 
 
+def deadline_info(value: str, now: datetime) -> dict[str, Any]:
+    """Compare instants, not wall-clock hours across a daylight-saving change."""
+    if not isinstance(value, str):
+        raise ValueError("Expected a timestamp")
+    end = datetime.fromisoformat(value)
+    if end.tzinfo is None:
+        raise ValueError("Expected an explicit UTC offset")
+    end = end.astimezone(timezone.utc)
+    remaining = end - now.astimezone(timezone.utc)
+    return {
+        "utc": end.isoformat().replace("+00:00", "Z"),
+        "remaining_ms": max(0, remaining // timedelta(milliseconds=1)),
+        "remaining_human": human_duration(remaining.total_seconds()),
+        "reached": remaining <= timedelta(0),
+    }
+
+
 def latest_user_before(items: list[TimelineItem], now: datetime) -> TimelineItem | None:
     users = [item for item in items if item.role == "user" and item.timestamp <= now]
     return users[-1] if users else None
@@ -93,7 +102,7 @@ def build_hook_context(hook_input: dict[str, Any], now: datetime | None = None) 
                 timeline = load_timeline(resolved_transcript_path, include_tools=False, max_bytes=5_000_000)
                 transcript_status = "ok"
             except Exception as exc:  # pragma: no cover - defensive hook path
-                transcript_status = f"unavailable: {type(exc).__name__}: {exc}"
+                transcript_status = f"unavailable: {type(exc).__name__}"
 
     previous_user = latest_user_before(timeline, now)
     notes: list[str] = []
@@ -131,7 +140,6 @@ def build_hook_context(hook_input: dict[str, Any], now: datetime | None = None) 
         "elapsed_since_previous_user": elapsed,
         "notes": notes,
         "mcp_server": "quiet_clock",
-        "mcp_affordances": MCP_AFFORDANCES,
     }
 
 
@@ -157,9 +165,7 @@ def render_hook_context(context: dict[str, Any]) -> str:
     if context.get("transcript_status") and context["transcript_status"] != "ok":
         lines.append(f"Transcript timing detail: {context['transcript_status']}.")
     lines.append(
-        "Use the quiet_clock MCP instead of guessing for timing/history questions. "
-        "For timeline/history tools, pass the session/thread id above when available; only use allow_latest=true when explicitly asking for latest-thread lookup. Tools: "
-        + "; ".join(context["mcp_affordances"])
-        + "."
+        "Times above are as of prompt submission. For history use quiet_clock.thread_timeline "
+        "or elapsed_since with this thread_id. Only use allow_latest on explicit request."
     )
     return "\n".join(lines)

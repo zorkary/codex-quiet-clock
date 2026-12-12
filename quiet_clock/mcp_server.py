@@ -3,25 +3,28 @@ from __future__ import annotations
 
 import json
 import sys
-from datetime import datetime, timezone
+from datetime import timedelta
 from pathlib import Path
 from typing import Any, Callable
 
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from quiet_clock.time_context import current_time_info, human_duration
+from quiet_clock import __version__
+from quiet_clock.time_context import current_time_info, deadline_info, human_duration, utc_now
 from quiet_clock.transcript import (
     DEFAULT_SNIPPET_CHARS,
+    ThreadRef,
     find_messages,
     load_timeline,
+    matching_items,
     missing_thread_error,
     normalize_snippet_chars,
     resolve_thread,
 )
 
 SERVER_NAME = "quiet_clock"
-SERVER_VERSION = "0.1.0"
+SERVER_VERSION = __version__
 
 
 def bool_arg(arguments: dict[str, Any], name: str, default: bool = False) -> bool:
@@ -30,7 +33,7 @@ def bool_arg(arguments: dict[str, Any], name: str, default: bool = False) -> boo
         return value
     if isinstance(value, str):
         return value.lower() in {"1", "true", "yes", "on"}
-    return bool(value)
+    return False
 
 
 def privacy_args(arguments: dict[str, Any]) -> dict[str, Any]:
@@ -41,8 +44,22 @@ def privacy_args(arguments: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def thread_info(ref: ThreadRef, privacy: dict[str, Any]) -> dict[str, Any]:
+    return ref.as_dict(
+        include_path=privacy["debug_paths"],
+        include_context=privacy["include_snippets"] and privacy["snippet_chars"] > 0,
+    )
+
+
 def tool_now(arguments: dict[str, Any]) -> dict[str, Any]:
-    return {"ok": True, "time": current_time_info()}
+    now = utc_now()
+    result = {"ok": True, "time": current_time_info(now)}
+    if "deadline" in arguments:
+        try:
+            result["deadline"] = deadline_info(arguments["deadline"], now)
+        except (ValueError, OverflowError):
+            return {"ok": False, "error": "Use an ISO 8601 deadline with Z or a UTC offset, e.g. 2030-06-01T14:30:00-07:00."}
+    return result
 
 
 def tool_thread_timeline(arguments: dict[str, Any]) -> dict[str, Any]:
@@ -58,7 +75,7 @@ def tool_thread_timeline(arguments: dict[str, Any]) -> dict[str, Any]:
     selected = items[-max(1, min(last_n, 200)) :]
     return {
         "ok": True,
-        "thread": ref.as_dict(include_path=privacy["debug_paths"]),
+        "thread": thread_info(ref, privacy),
         "count": len(selected),
         "items": [
             item.as_dict(privacy["snippet_chars"], include_snippet=privacy["include_snippets"])
@@ -68,29 +85,36 @@ def tool_thread_timeline(arguments: dict[str, Any]) -> dict[str, Any]:
 
 
 def _find_item(arguments: dict[str, Any]):
+    occurrence = arguments.get("occurrence", "latest")
+    if occurrence not in ("first", "latest"):
+        return None, None, "occurrence must be first or latest"
     thread_id = arguments.get("thread_id") or None
     allow_latest = bool_arg(arguments, "allow_latest", False)
     ref = resolve_thread(thread_id, allow_latest=allow_latest)
     if not ref:
         return None, None, missing_thread_error()["error"]
-    items = load_timeline(ref.rollout_path, include_tools=True, max_bytes=None)
     message_id = arguments.get("message_id") or ""
     turn_id = arguments.get("turn_id") or ""
     query = arguments.get("query") or ""
+    include_tools = bool(message_id) or arguments.get("role") == "tool"
+    items = load_timeline(ref.rollout_path, include_tools=include_tools)
     if message_id:
         for item in items:
             if item.id == message_id:
                 return ref, item, ""
     if turn_id:
-        for item in reversed(items):
-            if item.turn_id == turn_id or item.id == f"turn:{turn_id}":
+        # A completed turn also has a task_complete event. Measure from the start.
+        for item in items:
+            if item.item_type in ("task_started", "turn_context") and item.turn_id == turn_id:
                 return ref, item, ""
+        return ref, None, "No recorded start for that turn"
     if query:
-        terms = [term.lower() for term in query.split() if term.strip()]
-        for item in reversed(items):
-            haystack = item.text.lower()
-            if terms and all(term in haystack for term in terms):
-                return ref, item, ""
+        if not isinstance(query, str) or not query.strip():
+            return ref, None, "Expected search text"
+        ordered = items if occurrence == "first" else reversed(items)
+        match = next(matching_items(ordered, query, arguments.get("role")), None)
+        if match:
+            return ref, match, ""
     return ref, None, "No matching message or turn found"
 
 
@@ -99,14 +123,16 @@ def tool_elapsed_since(arguments: dict[str, Any]) -> dict[str, Any]:
     ref, item, error = _find_item(arguments)
     if not item:
         return {"ok": False, "error": error}
-    now = datetime.now(timezone.utc)
-    elapsed_seconds = max(0, (now - item.timestamp).total_seconds())
+    now = utc_now()
+    elapsed = now - item.timestamp
+    if elapsed < timedelta(0):
+        return {"ok": False, "error": "The recorded timestamp is in the future. Check the system clock."}
     return {
         "ok": True,
-        "thread": ref.as_dict(include_path=privacy["debug_paths"]) if ref else None,
+        "thread": thread_info(ref, privacy),
         "target": item.as_dict(privacy["snippet_chars"], include_snippet=privacy["include_snippets"]),
-        "elapsed_ms": int(elapsed_seconds * 1000),
-        "elapsed_human": human_duration(elapsed_seconds),
+        "elapsed_ms": elapsed // timedelta(milliseconds=1),
+        "elapsed_human": human_duration(elapsed.total_seconds()),
         "now": current_time_info(now),
     }
 
@@ -127,6 +153,7 @@ def tool_find_message(arguments: dict[str, Any]) -> dict[str, Any]:
         include_snippets=privacy["include_snippets"],
         snippet_chars=privacy["snippet_chars"],
         debug_paths=privacy["debug_paths"],
+        occurrence=arguments.get("occurrence", "latest"),
     )
 
 
@@ -139,8 +166,8 @@ def tool_staleness_report(arguments: dict[str, Any]) -> dict[str, Any]:
     if not ref:
         return missing_thread_error()
     items = load_timeline(ref.rollout_path, include_tools=False, max_bytes=None)
-    users = [item for item in items if item.role == "user"]
-    now = datetime.now(timezone.utc)
+    now = utc_now()
+    users = [item for item in items if item.role == "user" and item.timestamp <= now]
     notes: list[str] = []
     long_gaps: list[dict[str, Any]] = []
     previous = None
@@ -167,7 +194,7 @@ def tool_staleness_report(arguments: dict[str, Any]) -> dict[str, Any]:
         notes.append("Prompt contains relative timing language; use exact dates/times when answering.")
     return {
         "ok": True,
-        "thread": ref.as_dict(include_path=privacy["debug_paths"]),
+        "thread": thread_info(ref, privacy),
         "now": current_time_info(now),
         "latest_user": users[-1].as_dict(privacy["snippet_chars"], include_snippet=privacy["include_snippets"]) if users else None,
         "long_gaps": long_gaps[-10:],
@@ -178,16 +205,31 @@ def tool_staleness_report(arguments: dict[str, Any]) -> dict[str, Any]:
 THREAD_TOOL_OPTIONS: dict[str, Any] = {
     "thread_id": {"type": "string", "description": "Preferred. Pass the session/thread id from Quiet Clock hook context."},
     "allow_latest": {"type": "boolean", "description": "Explicitly allow fallback to the most recently updated local Codex thread."},
-    "include_snippets": {"type": "boolean", "description": "Include compact message snippets. Defaults true."},
+    "include_snippets": {"type": "boolean", "description": "Set false to omit snippets, thread title and working directory. Defaults true."},
     "snippet_chars": {"type": "integer", "minimum": 0, "maximum": 1000, "description": "Maximum characters per snippet."},
     "debug_paths": {"type": "boolean", "description": "Include raw local transcript path for debugging. Defaults false."},
 }
 
 
+SEARCH_OPTIONS = {
+    "role": {"type": "string", "enum": ["user", "assistant", "system", "tool"]},
+    "occurrence": {
+        "type": "string", "enum": ["first", "latest"], "default": "latest",
+        "description": "Choose the earliest or latest matching text. Use first with role=user for the original request.",
+    },
+}
+
+
 TOOLS: dict[str, tuple[str, dict[str, Any], Callable[[dict[str, Any]], dict[str, Any]]]] = {
     "now": (
-        "Return current UTC/local time, timezone, local date, and process monotonic timestamp.",
-        {"type": "object", "properties": {}, "additionalProperties": False},
+        "Read the clock without thread access. Optionally measure time left until a deadline. Does not set a timer.",
+        {
+            "type": "object",
+            "properties": {
+                "deadline": {"type": "string", "description": "ISO 8601 timestamp with Z or an explicit UTC offset."}
+            },
+            "additionalProperties": False,
+        },
         tool_now,
     ),
     "thread_timeline": (
@@ -204,7 +246,7 @@ TOOLS: dict[str, tuple[str, dict[str, Any], Callable[[dict[str, Any]], dict[str,
         tool_thread_timeline,
     ),
     "elapsed_since": (
-        "Return elapsed time since a message id, turn id, or query match.",
+        "Measure time since a message, the start of a turn, or a text match. Role and occurrence apply to text only.",
         {
             "type": "object",
             "properties": {
@@ -212,19 +254,20 @@ TOOLS: dict[str, tuple[str, dict[str, Any], Callable[[dict[str, Any]], dict[str,
                 "message_id": {"type": "string"},
                 "turn_id": {"type": "string"},
                 "query": {"type": "string"},
+                **SEARCH_OPTIONS,
             },
             "additionalProperties": False,
         },
         tool_elapsed_since,
     ),
     "find_message": (
-        "Find prior user or assistant messages by text.",
+        "Find messages by text. A role filter can restrict results to a speaker or tool names.",
         {
             "type": "object",
             "properties": {
                 **THREAD_TOOL_OPTIONS,
                 "query": {"type": "string"},
-                "role": {"type": "string", "enum": ["user", "assistant", "system", "tool"]},
+                **SEARCH_OPTIONS,
                 "limit": {"type": "integer", "minimum": 1, "maximum": 50},
             },
             "required": ["query"],
@@ -302,8 +345,10 @@ def handle_request(message: dict[str, Any]) -> dict[str, Any] | None:
             }
         try:
             result = TOOLS[name][2](arguments)
-        except Exception as exc:  # pragma: no cover - MCP safety boundary
-            result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        except OSError:
+            result = {"ok": False, "error": "The local transcript could not be read."}
+        except Exception as exc:  # Never echo file paths or the caller's input.
+            result = {"ok": False, "error": f"Quiet Clock could not process the request ({type(exc).__name__})."}
         return {"jsonrpc": "2.0", "id": request_id, "result": result_content(result)}
 
     if request_id is None:
@@ -326,7 +371,7 @@ def main() -> int:
             response = {
                 "jsonrpc": "2.0",
                 "id": None,
-                "error": {"code": -32700, "message": f"Parse/server error: {type(exc).__name__}: {exc}"},
+                "error": {"code": -32700, "message": f"Parse/server error: {type(exc).__name__}"},
             }
         if response is not None:
             print(json.dumps(response, separators=(",", ":")), flush=True)

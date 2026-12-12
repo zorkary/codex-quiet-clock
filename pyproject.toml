@@ -1,7 +1,7 @@
 [project]
 name = "quiet-clock"
-version = "0.1.0"
-description = "Local read-only timing context hook and MCP for Codex."
+version = "0.2.0"
+description = "Find when something happened in a Codex thread, using local timestamps."
 requires-python = ">=3.11"
 dependencies = []
 

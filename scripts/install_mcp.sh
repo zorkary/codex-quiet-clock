@@ -8,4 +8,4 @@ if codex mcp list 2>/dev/null | awk '{print $1}' | grep -qx 'quiet_clock'; then
   codex mcp remove quiet_clock >/dev/null
 fi
 codex mcp add quiet_clock -- python3 "$SERVER"
-codex mcp list | sed -n '1,120p'
+echo "Registered the quiet_clock MCP server."
